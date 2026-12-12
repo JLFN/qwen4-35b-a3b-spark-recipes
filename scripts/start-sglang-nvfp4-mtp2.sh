@@ -24,6 +24,14 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 [ -x "$VENV/bin/python" ] || { echo "missing venv: $VENV"; exit 1; }
 [ -f "$MODEL/config.json" ] || { echo "missing model: $MODEL"; exit 1; }
 
+# The Rust tokenizer prefers tokenizer.json. The native Qwen4 tokenizer is a
+# tiktoken file, which the Rust loader rejects for model_type qwen4_moe; the
+# checkpoint ships a HuggingFace tokenizer under tokenizer-compat/.
+if [ -f "$MODEL/tokenizer-compat/tokenizer.json" ] && [ ! -e "$MODEL/tokenizer.json" ]; then
+    ln -s tokenizer-compat/tokenizer.json "$MODEL/tokenizer.json"
+    echo "linked $MODEL/tokenizer.json -> tokenizer-compat/tokenizer.json"
+fi
+
 if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
     echo "port $PORT already in use"
     exit 1

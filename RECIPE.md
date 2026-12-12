@@ -135,16 +135,38 @@ out of Python. It does not replace the Python model scheduler or the CUDA
 kernels, and there is no pure-Rust inference engine in this tree. sgl-router
 is a load balancer in front of Python engines.
 
-Known Rust limitation, hit during bring-up: the Rust MM pipeline does not
-support model_type qwen4_exp. With SGLANG_RUST_SERVER=1 and no flag, startup
-aborts with:
+Qwen4 Rust MM bring-up required two fork/local changes. Both are applied by
+the scripts in this repository:
 
-    RuntimeError: SGLANG_RUST_SERVER=1: no Rust MM pipeline for
-    model_type='qwen4_exp' (supported: qwen2_5_vl, qwen2_vl, qwen3_5, ...)
+1. The Rust MM family allowlist in python/sglang/srt/rust_server/multimodal.py
+   omitted qwen4_exp. Startup aborts before binding the port with:
 
-Pass --disable-multimodal to serve text-only with the Rust frontend, which is
-what the launcher does by default (MULTIMODAL=0). Unset SGLANG_RUST_SERVER to
-keep the vision tower on the Python frontend. Text benchmarks are unaffected.
+       RuntimeError: SGLANG_RUST_SERVER=1: no Rust MM pipeline for
+       model_type='qwen4_exp' (supported: qwen2_5_vl, qwen2_vl, qwen3_5, ...)
+
+   The Python Qwen VL processor already handles qwen4_exp, and the checkpoint
+   uses Qwen2VLImageProcessorFast with patch 16, merge 2, temporal 2 and
+   mean/std 0.5. Adding qwen4_exp and qwen4 to the qwen_vl family's
+   model_types is enough; no Rust kernel code changes. setup-sglang-qwen4.sh
+   applies the edit idempotently.
+
+2. The Rust tokenizer prefers tokenizer.json and otherwise reads
+   tiktoken.model. Qwen4's native tokenizer is a tiktoken model with
+   model_type qwen4_moe, which the Rust loader rejects:
+
+       ValueError: runtime start failed: tokenizer load failed
+       (.../tiktoken.model): Unsupported tiktoken model_type 'qwen4_moe'
+
+   The checkpoint ships a HuggingFace tokenizer at
+   tokenizer-compat/tokenizer.json. Expose it at the model root with a
+   symlink; start-sglang-nvfp4-mtp2.sh creates it when missing:
+
+       ln -s tokenizer-compat/tokenizer.json "$MODEL/tokenizer.json"
+
+Until both changes are in place, set MULTIMODAL=0 (--disable-multimodal) to
+serve text-only, which is the launcher default. Unset SGLANG_RUST_SERVER to
+keep the vision tower on the Python frontend instead. Text benchmarks are
+unaffected by either mode.
 
 ### Disk layout and PLE placement
 

@@ -16,6 +16,24 @@ fi
 git -C "$ROOT" fetch origin "$REF"
 git -C "$ROOT" checkout --detach FETCH_HEAD
 
+# The data-driven Rust MM allowlist omits qwen4_exp even though the Python
+# Qwen VL processor handles it. Add the model type idempotently.
+python3 - "$ROOT/python/sglang/srt/rust_server/multimodal.py" <<'PY'
+import sys
+
+path = sys.argv[1]
+text = open(path).read()
+if '"qwen4_exp"' not in text:
+    text = text.replace(
+        '"qwen3_5_moe",',
+        '"qwen3_5_moe",\n                "qwen4_exp",\n                "qwen4",',
+    )
+    open(path, "w").write(text)
+    print("patched qwen4_exp into", path)
+else:
+    print("qwen4_exp already present in", path)
+PY
+
 if ! command -v rustup >/dev/null 2>&1; then
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal
