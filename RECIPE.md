@@ -135,6 +135,17 @@ out of Python. It does not replace the Python model scheduler or the CUDA
 kernels, and there is no pure-Rust inference engine in this tree. sgl-router
 is a load balancer in front of Python engines.
 
+Known Rust limitation, hit during bring-up: the Rust MM pipeline does not
+support model_type qwen4_exp. With SGLANG_RUST_SERVER=1 and no flag, startup
+aborts with:
+
+    RuntimeError: SGLANG_RUST_SERVER=1: no Rust MM pipeline for
+    model_type='qwen4_exp' (supported: qwen2_5_vl, qwen2_vl, qwen3_5, ...)
+
+Pass --disable-multimodal to serve text-only with the Rust frontend, which is
+what the launcher does by default (MULTIMODAL=0). Unset SGLANG_RUST_SERVER to
+keep the vision tower on the Python frontend. Text benchmarks are unaffected.
+
 ### Disk layout and PLE placement
 
 The Spark has three usable mounts:
@@ -227,6 +238,7 @@ missing or the port is busy. Tunables are environment variables:
 | DRAFTS | 2 | MTP draft tokens, 2 for MTP-2 |
 | KV_DTYPE | fp8_e4m3 | 8-bit KV cache |
 | PLE_MODE | resident | resident in unified memory; file for file-backed |
+| MULTIMODAL | 0 | 0 passes --disable-multimodal, required with the Rust frontend |
 | MODEL | ~/models/qwen4-nvfp4 | NVFP4 checkpoint |
 | PLE_DIR | ~/models/qwen4-ple | file-backed PLE table, used when PLE_MODE=file |
 
@@ -251,6 +263,7 @@ head weights.
       --model-path $HOME/models/qwen4-nvfp4 \
       --trust-remote-code \
       --tp-size 1 \
+      --disable-multimodal \
       --mem-fraction-static 0.72 \
       --context-length 1048576 \
       --kv-cache-dtype fp8_e4m3 \

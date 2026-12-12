@@ -14,6 +14,7 @@ DRAFTS="${DRAFTS:-2}"
 KV_DTYPE="${KV_DTYPE:-fp8_e4m3}"
 PLE_MODE="${PLE_MODE:-resident}"
 PLE_DIR="${PLE_DIR:-$HOME/models/qwen4-ple}"
+MULTIMODAL="${MULTIMODAL:-0}"
 
 export SGLANG_RUST_SERVER=1
 export TORCH_CUDA_ARCH_LIST="12.1"
@@ -39,12 +40,18 @@ fi
 
 echo "model: $MODEL"
 echo "ple:   $PLE_NOTE"
+if [ "$MULTIMODAL" = "1" ]; then
+    MM_ARGS=()
+else
+    MM_ARGS=(--disable-multimodal)
+fi
 echo "port:  $PORT, ctx $CTX, MTP $STEPS/$DRAFTS, mem $MEM_FRACTION, kv $KV_DTYPE"
 
 exec "$VENV/bin/python" -m sglang.launch_server \
     --model-path "$MODEL" \
     --trust-remote-code \
     --tp-size 1 \
+    "${MM_ARGS[@]}" \
     --mem-fraction-static "$MEM_FRACTION" \
     --context-length "$CTX" \
     --kv-cache-dtype "$KV_DTYPE" \
