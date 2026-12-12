@@ -6,3 +6,4 @@ venvs/
 __pycache__/
 *.log
 AGENTS.md
+INVENTORY.md
