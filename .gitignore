@@ -5,3 +5,4 @@ venvs/
 .venv/
 __pycache__/
 *.log
+AGENTS.md

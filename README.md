@@ -31,6 +31,22 @@ Harness: 400-token code prompt, temperature 0, median of three, one stream.
 Best code setting: n_max 7, p_min 0.5. Prose does not improve with DFlash2
 (about 37 tok/s).
 
+## Measured results, SGLang NVFP4, MTP-2
+
+Same code prompt, temperature 0, one stream, native 1M context, fp8_e4m3 KV,
+prose and code via the Rust frontend.
+
+| Path | Decode tok/s | MTP acceptance |
+| --- | ---: | ---: |
+| SGLang NVFP4 MTP-2 (1 step, 2 drafts) | 56.06 | 2.0 of 2, 100% |
+| llama.cpp Q8 DFlash2, n_max 7, p_min 0.5 | 95.23 | 81.2% |
+
+The NVFP4 target halves expert weight traffic, but on one GB10 the SGLang
+step cost is higher than the llama.cpp DFlash2 verify path. The official
+MTP 3/1/4 configuration is the next measurement. Vision is verified on the
+SGLang path: a 112x112 red PNG returned "red" with 102 prompt tokens through
+the Rust frontend and Rust multimodal pipeline.
+
 ## Repository layout
 
     RECIPE.md                              full engineering recipe
