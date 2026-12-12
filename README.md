@@ -10,9 +10,9 @@ cutoff; MTP-2 with a Q4 output head is the prose alternative.
 - Coding, and the default: DFlash2 Q8 with the cumulative cutoff at 0.30.
   96.04 tok/s on a code prompt, 4.69 seconds per HumanEval problem,
   89.6 percent HumanEval and 86.0 percent HumanEval+.
-- Prose and general use: MTP-2 with the Q4 output head. 42.99 tok/s on a
-  short prose prompt, 34.2 tok/s on Promessi Sposi at 34.8K context,
-  86.6 percent HumanEval+.
+- MTP is retired. It measured 42.99 tok/s on short prose and 34.2 at 34.8K
+  context on the Spark, and 73.61 on the local RTX 4070 SUPER, but it is
+  slower on code where it matters. The MTP heads stay in MTP/ as reference.
 - Target-only baseline: 11.20 seconds per HumanEval problem, so DFlash2 is
   2.39x faster and MTP-2 Q4 is 1.71x faster.
 
@@ -81,7 +81,6 @@ Then install the launcher and start it:
     install -m755 scripts/start.sh "$HOME/qwen4-fp8-llamacpp/start.sh"
     pkill -TERM -f llama-server
     "$HOME/qwen4-fp8-llamacpp/start.sh"          # DFLASH, the default
-    "$HOME/qwen4-fp8-llamacpp/start.sh" prose    # MTP-2 Q4
 
 The server listens on 0.0.0.0:8000, alias Qwen4-35B-A3B, with 1,048,576
 context, q8_0 K/V, three unified slots and PLE on the CPU.
