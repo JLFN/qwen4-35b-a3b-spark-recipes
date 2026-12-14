@@ -1,0 +1,150 @@
+{
+  "code": {
+    "reps": [
+      {
+        "rep": 1,
+        "warmup": false,
+        "prompt_n": 58,
+        "predicted_n": 128,
+        "prefill_tps": 240.65,
+        "decode_tps": 96.51,
+        "draft_n": 124,
+        "draft_accepted": 103,
+        "accept_pct": 83.06,
+        "mean_accepted_per_step": 5.12,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 1.561
+      },
+      {
+        "rep": 2,
+        "warmup": false,
+        "prompt_n": 58,
+        "predicted_n": 128,
+        "prefill_tps": 254.0,
+        "decode_tps": 95.69,
+        "draft_n": 124,
+        "draft_accepted": 103,
+        "accept_pct": 83.06,
+        "mean_accepted_per_step": 5.12,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 1.559
+      },
+      {
+        "rep": 3,
+        "warmup": false,
+        "prompt_n": 58,
+        "predicted_n": 128,
+        "prefill_tps": 257.93,
+        "decode_tps": 95.81,
+        "draft_n": 124,
+        "draft_accepted": 103,
+        "accept_pct": 83.06,
+        "mean_accepted_per_step": 5.12,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 1.554
+      }
+    ],
+    "median_decode_tps": 95.81,
+    "median_prefill_tps": 254.0,
+    "median_accept_pct": 83.06,
+    "median_mean_accepted": 5.12,
+    "median_minflt_delta": 0,
+    "sample_text": "```python\nfrom typing import List\n\n\ndef merge_intervals(intervals: List[List[int]]) -> List[List[int]]:\n    \"\"\"Merge all overlapping intervals.\n\n    Args:\n        intervals: A list of intervals, where each interval is represented\n                   as a list of two integers [start, end].\n\n    Returns:\n        A list of merged intervals, sorted by start time.\n\n    Examples:\n        >>> merge_intervals([[1, 3], [2, 6], [8, 10], [15, 18]])\n        [[1, 6], [8, "
+  },
+  "prose": {
+    "reps": [
+      {
+        "rep": 1,
+        "warmup": false,
+        "prompt_n": 58,
+        "predicted_n": 128,
+        "prefill_tps": 264.06,
+        "decode_tps": 40.7,
+        "draft_n": 98,
+        "draft_accepted": 55,
+        "accept_pct": 56.12,
+        "mean_accepted_per_step": 1.75,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 3.364
+      },
+      {
+        "rep": 2,
+        "warmup": false,
+        "prompt_n": 58,
+        "predicted_n": 128,
+        "prefill_tps": 257.74,
+        "decode_tps": 40.76,
+        "draft_n": 98,
+        "draft_accepted": 55,
+        "accept_pct": 56.12,
+        "mean_accepted_per_step": 1.75,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 3.345
+      },
+      {
+        "rep": 3,
+        "warmup": false,
+        "prompt_n": 58,
+        "predicted_n": 128,
+        "prefill_tps": 253.52,
+        "decode_tps": 40.71,
+        "draft_n": 98,
+        "draft_accepted": 55,
+        "accept_pct": 56.12,
+        "mean_accepted_per_step": 1.75,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 3.353
+      }
+    ],
+    "median_decode_tps": 40.71,
+    "median_prefill_tps": 257.74,
+    "median_accept_pct": 56.12,
+    "median_mean_accepted": 1.75,
+    "median_minflt_delta": 0,
+    "sample_text": "# The Reckoning of Distance: How Maritime Navigation Rewrote Humanity's Sense of Place and Time\n\n## I. The Open Sea Before Instruments\n\nThe Phoenicians knew the Mediterranean the way a spider knows its web\u2014not through measurement but through an almost cellular memory of currents, wind-shadows, and the particular quality of light that falls on a headland at dusk. Around 1500 BCE, their cedar-built vessels slipped out of Tyre and Sidon carrying purple dye, cedar wood, and glass beads, threading between islands with a confidence that baffled later Greek writers. Herodotus recorded their extraordinary voyage down"
+  },
+  "promessi_32k": {
+    "reps": [
+      {
+        "rep": 0,
+        "ctx_tokens": 34831,
+        "predicted_n": 128,
+        "prefill_tps": 1653.57,
+        "decode_tps": 26.85,
+        "draft_n": 53,
+        "draft_accepted": 20,
+        "accept_pct": 37.74,
+        "mean_accepted_per_step": 1.19,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 25.837
+      },
+      {
+        "rep": 1,
+        "ctx_tokens": 34831,
+        "predicted_n": 128,
+        "prefill_tps": 2060.58,
+        "decode_tps": 28.34,
+        "draft_n": 53,
+        "draft_accepted": 20,
+        "accept_pct": 37.74,
+        "mean_accepted_per_step": 1.19,
+        "minflt_delta": 0,
+        "majflt_delta": 0,
+        "wall_s": 21.409
+      }
+    ],
+    "median_decode_tps": 27.59,
+    "median_prefill_tps": 1857.07,
+    "median_accept_pct": 37.74,
+    "median_mean_accepted": 1.19,
+    "median_minflt_delta": 0.0,
+    "sample_text": " il suo nemico a segno che, per poco che gli restasse\nla forza, non avrebbe esitato a seguirlo in quel ricovero; ma, per\nquel momento, era al di l\u00e0 di ogni cosa. I due feriti erano ancora\nvivi; e, per soccorrerli, si pens\u00f2 a portarli dentro la chiesa.\nL'orrore che si aveva di quei due corpi, e il timore di qualche\nnuova zuffa, facevan nascere, in quel momento, un gran desiderio di\nstar lontano da loro. Ma, da qual parte? Chi"
+  }
+}

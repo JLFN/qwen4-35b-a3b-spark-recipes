@@ -7,7 +7,16 @@ cutoff; MTP-2 with a Q4 output head is the prose alternative.
 
 ## Best configurations
 
-- Coding, and the default: DFlash2 Q8 with the cumulative cutoff at 0.30.
+- Fastest measured on this Spark: the official Swift-Qwen4-35B-A3B Q8_0 split
+  with the same Q8 DFlash2 drafter and the graph/plan-cache engine. 130.97
+  tok/s on the short code probe, 54.41 on prose and 44.81 at 34.8K context,
+  with 88.03, 56.82 and 54.41 percent acceptance. See RECIPE-SWIFT-Q8.md.
+- The PR #2 tree adds the scheduler fixes and is faster still on the same
+  Swift model with the fused K/V row-list path off: 134.98 tok/s on the short
+  code probe at 91.23 percent, 57.35 on prose and 53.72 at 34.8K. See
+  PR2-ACCEPTANCE-FINDING.md. Engine PR:
+  https://github.com/JLFN/llama.cpp/pull/2
+- Coding, and the FP8 default: DFlash2 Q8 with the cumulative cutoff at 0.30.
   96.04 tok/s on a code prompt, 4.69 seconds per HumanEval problem,
   89.6 percent HumanEval and 86.0 percent HumanEval+.
 - MTP is retired. It measured 42.99 tok/s on short prose and 34.2 at 34.8K
@@ -66,11 +75,17 @@ falls.
 
 ## Repository layout
 
+    RECIPE-SWIFT-Q8.md                  Swift Q8 + DFlash2 best measured setup
     scripts/setup-llamacpp-pr33695.sh   build llama.cpp at PR 33695 for sm_121
+    scripts/start-best.sh               shared best launcher, FP8 default
+    scripts/start-best-swift.sh         Swift Q8 wrapper for the same launcher
+    scripts/speedtest-best.sh           probe + bench_ref speed test
     scripts/start.sh                    start server; mode options, DFLASH default
     scripts/start-recommended.sh        two-mode wrapper kept for compatibility
     scripts/start-llamacpp-dflash2.sh   standalone DFlash2 launcher
     patches/q4-dflash2-cum.patch        cumulative draft cutoff patch
+    PR2-ACCEPTANCE-FINDING.md           why PR #2 acceptance fell, and the fix
+    backups/qwen4-hnorm-per-stream.patch  MTP hnorm grouped-RMS correction
 
 ## Quick start
 

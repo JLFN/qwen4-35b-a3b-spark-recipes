@@ -1,0 +1,855 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 5ee43bb20..aea96f64d 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -15,6 +15,7 @@
+ #include <cassert>
+ #include <cmath>
+ #include <cstring>
++#include <cstdlib>
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
+@@ -1676,6 +1677,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
+         auto & ctx_dft = params.ctx_dft;
++        // cumulative draft-path probability gate; 0 disables
++        const float p_cum_min = [] {
++            const char * e = std::getenv("Q4_DFLASH_P_CUM_MIN");
++            return e ? std::strtof(e, nullptr) : 0.30f;
++        }();
+ 
+         batch.clear();
+ 
+@@ -1743,6 +1749,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             std::vector<float>   probs;
+             std::vector<int32_t> sorted_idx;
+ 
++            float cum_p = 1.0f;
+             int32_t predecessor = 0;
+             for (int32_t i = 1; i < n_block_tokens; ++i) {
+                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
+@@ -1759,7 +1766,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                         sum += probs[k];
+                     }
+-                    if (1.0f / sum < params.p_min) {
++                    const float p_i = 1.0f / sum;
++                    if (p_i < params.p_min) {
++                        break;
++                    }
++                    cum_p *= p_i;
++                    if (p_cum_min > 0.0f && cum_p < p_cum_min) {
+                         break;
+                     }
+                     for (int32_t k = 0; k < top_k; ++k) {
+diff --git a/conversion/qwen.py b/conversion/qwen.py
+index 02e4cb3ed..67c89a93b 100644
+--- a/conversion/qwen.py
++++ b/conversion/qwen.py
+@@ -890,6 +890,11 @@ class Qwen3_5MoeTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
+ class DFlashModel(Qwen3Model):
+     model_arch = gguf.MODEL_ARCH.DFLASH
+ 
++    def tensor_force_quant(self, name, new_name, bid, n_dims):
++        if new_name.endswith(("selector_predecessor.weight", "selector_successor.weight")):
++            return gguf.GGMLQuantizationType.BF16
++        return super().tensor_force_quant(name, new_name, bid, n_dims)
++
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+         self._target_is_inkling2 = False
+@@ -927,7 +932,12 @@ class DFlashModel(Qwen3Model):
+         if target_cls is not type(self):
+             if target_arch == "NemotronHForCausalLM":
+                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
++            _orig_cls = self.__class__
++            self.__class__ = target_cls
++            try:
++                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
++            finally:
++                self.__class__ = _orig_cls
+         else:
+             super().set_vocab()
+ 
+diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
+index 08b0d07e9..56b689989 100644
+--- a/ggml/src/ggml-cuda/common.cuh
++++ b/ggml/src/ggml-cuda/common.cuh
+@@ -1455,15 +1455,16 @@ struct ggml_backend_cuda_context {
+     int curr_stream_no = 0;
+ 
+ #ifdef USE_CUDA_GRAPH
+-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
+-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
+-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
++    // Map from structural graph key to cuda_graph - keeps separate slots per width/phase
++    std::unordered_map<uint64_t, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+ 
+     int64_t next_graph_eviction_time = 0;
+     int64_t last_graph_use_time = 0;
++    uint64_t last_cgraph_uid = 0;
++    uint64_t last_cgraph_key = 0;
+ 
+     // defined in ggml-cuda.cu, which includes graph.cuh
+-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
++    ggml_cuda_graph * cuda_graph(uint64_t graph_key, int64_t time_now = ggml_time_us());
+ 
+     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
+     // if graphs are in use without having access to the specific graph key)
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index 0ea46cc9a..8893f62cc 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -16,7 +16,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wpass-failed"
+ #endif // __clang__
+-template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows> // D == head size
++template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool bias_indexed, bool use_kv_rows, bool use_sparse = false> // D == head size
+ __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
+ static __global__ void flash_attn_ext_vec(
+         const float2 * Q_ptr,
+@@ -122,7 +122,7 @@ static __global__ void flash_attn_ext_vec(
+     const int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
+     __builtin_assume(tid < nthreads);
+ 
+-    constexpr int ne_KQ      = ncols*D;
++    constexpr int ne_KQ      = ncols*(D > nthreads ? D : nthreads);
+     constexpr int ne_combine = nwarps*V_cols_per_iter*D;
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+     half2            VKQ[ncols][(D/2)/nthreads_V] = {{{0.0f, 0.0f}}};
+@@ -271,16 +271,23 @@ static __global__ void flash_attn_ext_vec(
+ #endif // V_DOT2_F32_F16_AVAILABLE
+     }
+ 
+-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
++    const int list_idx = (sequence % ne33) * gridDim.x + blockIdx.x;
++    const int32_t * sparse_idx = use_sparse ? KV_max + int64_t(list_idx)*ne11 : nullptr;
++    const int k_VKQ_max = use_sparse ? KV_max[int64_t(ne33)*gridDim.x*ne11 + list_idx]
++                        : (KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11);
+     const int32_t * rows = use_kv_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+-    if constexpr (!use_kv_rows) {
++    if constexpr (!use_kv_rows && !use_sparse) {
+         K += blockIdx.y*nthreads * s11;
+         V += blockIdx.y*nthreads * s21;
+     }
+-    maskh += blockIdx.y*nthreads;
++    if constexpr (!use_sparse) {
++        maskh += blockIdx.y*nthreads;
++    }
+     for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+              // Increment pointers after each loop:
+-             K += use_kv_rows ? 0 : gridDim.y*nthreads*s11, V += use_kv_rows ? 0 : gridDim.y*nthreads*s21, maskh += gridDim.y*nthreads) {
++             K += (use_kv_rows || use_sparse) ? 0 : gridDim.y*nthreads*s11,
++             V += (use_kv_rows || use_sparse) ? 0 : gridDim.y*nthreads*s21,
++             maskh += use_sparse ? 0 : gridDim.y*nthreads) {
+ 
+         // Calculate KQ tile and keep track of new maximum KQ values:
+         float KQ_reg[ncols]; // KQ in registers.
+@@ -294,23 +301,35 @@ static __global__ void flash_attn_ext_vec(
+ #pragma unroll
+         for (int i_KQ_0 = 0; i_KQ_0 < nthreads_KQ; ++i_KQ_0) {
+             const int i_KQ = threadIdx.y*WARP_SIZE + (nthreads_KQ == WARP_SIZE ? 0 : (threadIdx.x & ~(nthreads_KQ-1))) + i_KQ_0;
+-            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_VKQ_0 + i_KQ], 0))*s11 : K + i_KQ*s11;
++            const int k_pos = k_VKQ_0 + i_KQ;
++            const int kv_idx = use_sparse ? (k_pos < k_VKQ_max ? sparse_idx[k_pos] : -1) : 0;
++            const bool valid_k = !use_sparse || kv_idx >= 0;
++            const char * K_row = use_kv_rows ? K + int64_t(max(rows[k_pos], 0))*s11
++                               : use_sparse  ? (valid_k ? K + int64_t(kv_idx)*s11 : K)
++                                             : K + i_KQ*s11;
+ 
+ #pragma unroll
+             for (int j = 0; j < ncols; ++j) {
+-                float sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
+-                sum = warp_reduce_sum<nthreads_KQ>(sum);
+-
+-                if (use_logit_softcap) {
+-                    sum = logit_softcap*tanhf(sum);
+-                }
++                float sum;
++                if (valid_k) {
++                    sum = vec_dot_KQ(K_row, Q_reg[j], Q_i32[j], Q_ds[j]);
++                    sum = warp_reduce_sum<nthreads_KQ>(sum);
+ 
+-                if constexpr (!bias_indexed) {
+-                    if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
+-                        sum += slope*__half2float(maskh[j*ne11 + i_KQ]);
++                    if (use_logit_softcap) {
++                        sum = logit_softcap*tanhf(sum);
+                     }
+ 
+-                    KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
++                    if constexpr (!bias_indexed) {
++                        if (mask && (ncols == 1 || ic0 + j < int(ne01.z))) {
++                            const int mask_k = use_sparse ? kv_idx : i_KQ;
++                            const int mask_stride = use_sparse ? s31 : ne11;
++                            sum += slope*__half2float(maskh[j*mask_stride + mask_k]);
++                        }
++
++                        KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
++                    }
++                } else {
++                    sum = -INFINITY;
+                 }
+ 
+                 if ((nthreads_KQ == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_KQ) == uint32_t(i_KQ_0)) {
+@@ -358,7 +377,12 @@ static __global__ void flash_attn_ext_vec(
+ #pragma unroll
+         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
+             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+-            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*s21 : k*s21);
++            const int k_pos_v = k_VKQ_0 + k;
++            const int kv_idx_v = use_sparse ? (k_pos_v < k_VKQ_max ? sparse_idx[k_pos_v] : -1) : 0;
++            const bool valid_v = !use_sparse || kv_idx_v >= 0;
++            const char * V_row = V + (use_kv_rows ? int64_t(max(rows[k_pos_v], 0))*s21
++                                   : use_sparse  ? (valid_v ? int64_t(kv_idx_v)*s21 : 0)
++                                                 : k*s21);
+ 
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+             half2 KQ_k[ncols];
+@@ -366,6 +390,7 @@ static __global__ void flash_attn_ext_vec(
+             for (int j = 0; j < ncols; ++j) {
+                 KQ_k[j] = __half2half2(KQ[j*nthreads + k]);
+             }
++            if (valid_v) {
+ #pragma unroll
+             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                 half2 tmp[V_rows_per_thread/2];
+@@ -389,12 +414,14 @@ static __global__ void flash_attn_ext_vec(
+                     }
+                 }
+             }
++            }
+ #else
+             float KQ_k[ncols];
+ #pragma unroll
+             for (int j = 0; j < ncols; ++j) {
+                 KQ_k[j] = KQ[j*nthreads + k];
+             }
++            if (valid_v) {
+ #pragma unroll
+             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                 float2 tmp[V_rows_per_thread/2];
+@@ -409,6 +436,7 @@ static __global__ void flash_attn_ext_vec(
+                     }
+                 }
+             }
++            }
+ #endif // V_DOT2_F32_F16_AVAILABLE
+         }
+ 
+@@ -567,28 +595,38 @@ static __global__ void flash_attn_ext_vec(
+ #pragma clang diagnostic pop
+ #endif // __clang__
+ 
++bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst, const int cols_per_block);
++
+ template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+ 
+     const int nthreads = ggml_cuda_fattn_vec_get_nthreads_host(cc);
+     const int nwarps   = nthreads / WARP_SIZE;
+-    fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false>;
++    bool use_sparse = false;
++    fattn_kernel_t fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, false>;
++    if constexpr (!use_logit_softcap && D == 256 && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
++        if (ggml_cuda_flash_attn_ext_vec_shall_use_sparse(dst, cols_per_block)) {
++            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, false, true>;
++            use_sparse = true;
++        }
++    }
+     if constexpr (cols_per_block == 1 && !use_logit_softcap) {
+         if (dst->src[5]) {
+-            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true>;
++            fattn_kernel = flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, false, true, false>;
+         }
+     }
+     if constexpr (cols_per_block == 1 && (D == 64 || D == 128) && !use_logit_softcap) {
+         if (ggml_flash_attn_ext_bias_is_indexed(dst)) {
+-            fattn_kernel = dst->src[5] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, true>
+-                                       : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false>;
++            fattn_kernel = dst->src[5] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, true, false>
++                                       : flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, true, false, false>;
+         }
+     }
+     const bool need_f16_K = type_K == GGML_TYPE_F16;
+     const bool need_f16_V = type_V == GGML_TYPE_F16;
+     constexpr size_t nbytes_shared = 0;
+-    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
++    const int nbatch_fa = use_sparse ? nthreads : D;
++    launch_fattn<D, cols_per_block, 1, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, use_sparse);
+ }
+ 
+ template <int D, ggml_type type_K, ggml_type type_V>
+@@ -614,6 +652,17 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
+         return;
+     }
+ 
++    if constexpr ((D == 128 || D == 256) && type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
++        if (logit_softcap == 0.0f && Q->ne[1] > 2) {
++            if (Q->ne[1] <= 4) {
++                ggml_cuda_flash_attn_ext_vec_case_impl<D, 4, type_K, type_V, false>(ctx, dst);
++            } else {
++                ggml_cuda_flash_attn_ext_vec_case_impl<D, 8, type_K, type_V, false>(ctx, dst);
++            }
++            return;
++        }
++    }
++
+     constexpr int cols_per_block = 2;
+     if (logit_softcap == 0.0f) {
+         constexpr bool use_logit_softcap = false;
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index f19ed6203..f8e0abf3e 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -117,10 +117,12 @@ void ggml_cuda_flash_attn_ext_compact_mask(
+     const dim3 block_dim(256, 1, 1);
+     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
+     // the last group of queries is partial only if ncols1 does not divide n_queries
+-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+-    const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+-                        n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
+-                                             flash_attn_mask_to_sparse_indices<8, false>;
++    GGML_ASSERT(ncols1 == 1 || ncols1 == 2 || ncols1 == 4 || ncols1 == 8);
++    const auto kernel =
++        ncols1 == 1 ? flash_attn_mask_to_sparse_indices<1, false> :
++        ncols1 == 2 ? (n_queries % 2 != 0 ? flash_attn_mask_to_sparse_indices<2, true> : flash_attn_mask_to_sparse_indices<2, false>) :
++        ncols1 == 4 ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true> : flash_attn_mask_to_sparse_indices<4, false>) :
++                      (n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true> : flash_attn_mask_to_sparse_indices<8, false>);
+     ggml_cuda_kernel_launch(kernel, launch_params,
+         (const half *) mask->data, indices, counts, int(mask->ne[0]), n_queries, n_kv_max, s31, s33);
+     CUDA_CHECK(cudaGetLastError());
+@@ -192,6 +194,32 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ }
+ #endif // GGML_USE_HIP
+ 
++bool ggml_cuda_flash_attn_ext_vec_shall_use_sparse(const ggml_tensor * dst, const int cols_per_block) {
++#ifdef GGML_USE_MUSA
++    GGML_UNUSED_VARS(dst, cols_per_block);
++    return false;
++#else
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++
++    float max_bias = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++
++    const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
++    if (dst->src[5] != nullptr || ggml_flash_attn_ext_bias_is_indexed(dst) ||
++        mask == nullptr || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f ||
++        mask->ne[0] != K->ne[1] || mask->ne[1] < Q->ne[1] || mask->ne[2] != 1) {
++        return false;
++    }
++
++    const int64_t n_gather = std::min<int64_t>(K->ne[1], int64_t(cols_per_block) * n_kv_max);
++    return K->ne[1] >= std::max<int64_t>(4096, 2 * n_gather);
++#endif // !defined(GGML_USE_MUSA)
++}
++
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {
+ #ifdef GGML_USE_MUSA
+     GGML_UNUSED_VARS(cc, dst, ncols1, ncols2);
+@@ -802,7 +830,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+                 }
+             } else {
+                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+-                    if (Q->ne[1] <= 2) {
++                    if (Q->ne[1] <= 2 ||
++                        (Q->ne[1] <= 8 && (Q->ne[0] == 128 || Q->ne[0] == 256) && K->ne[1] >= 512 &&
++                         K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
++                         ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr)) {
+                         return BEST_FATTN_KERNEL_VEC;
+                     }
+                 } else {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41fdb..f4c060a4c 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -575,6 +575,8 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
+             GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
+         }
+         ctx.cuda_graphs.clear();
++        ctx.last_cgraph_uid = 0;
++        ctx.last_cgraph_key = 0;
+ #endif // USE_CUDA_GRAPH
+     }
+ 
+@@ -874,18 +876,31 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
+ }
+ 
+ #ifdef USE_CUDA_GRAPH
+-ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
+-    // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
+-    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
+-        next_graph_eviction_time = time_now + 10'000'000;
++static size_t ggml_cuda_graph_cache_limit() {
++    static const size_t limit = [] {
++        const char * env = getenv("GGML_CUDA_GRAPH_CACHE_SIZE");
++        const int v = env != nullptr ? atoi(env) : 32;
++        return v > 0 ? (size_t) v : 32;
++    }();
++    return limit;
++}
++
++ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(uint64_t graph_key, int64_t time_now) {
++    // Keep graphs for 60s so variable-width speculative verify graphs are not evicted between steps
++    constexpr int64_t idle_evict_us = 60'000'000;
++    if (!cuda_graphs.empty() && time_now - last_graph_use_time >= idle_evict_us) {
++        next_graph_eviction_time = time_now + idle_evict_us;
+     }
+     last_graph_use_time = time_now;
+ 
+-    // Sweep every 5s during active use, evicting graphs unused for at least 10s.
++    // Sweep every 10s during active use, evicting graphs unused for at least 60s
+     if (time_now >= next_graph_eviction_time) {
+-        next_graph_eviction_time = time_now + 5'000'000;
++        next_graph_eviction_time = time_now + 10'000'000;
+         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
+-            if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
++            if (it->first != graph_key && time_now - it->second->last_used_time >= idle_evict_us) {
++                if (it->first == last_cgraph_key) {
++                    last_cgraph_uid = 0;
++                }
+                 it = cuda_graphs.erase(it);
+             } else {
+                 ++it;
+@@ -893,9 +908,22 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
+         }
+     }
+ 
+-    auto it = cuda_graphs.find(first_node_ptr);
++    auto it = cuda_graphs.find(graph_key);
+     if (it == cuda_graphs.end()) {
+-        it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
++        const size_t max_graphs = ggml_cuda_graph_cache_limit();
++        while (cuda_graphs.size() >= max_graphs) {
++            auto oldest = cuda_graphs.begin();
++            for (auto cand = std::next(oldest); cand != cuda_graphs.end(); ++cand) {
++                if (cand->second->last_used_time < oldest->second->last_used_time) {
++                    oldest = cand;
++                }
++            }
++            if (oldest->first == last_cgraph_key) {
++                last_cgraph_uid = 0;
++            }
++            cuda_graphs.erase(oldest);
++        }
++        it = cuda_graphs.emplace(graph_key, std::make_unique<ggml_cuda_graph>()).first;
+     }
+     it->second->last_used_time = time_now;
+     return it->second.get();
+@@ -3129,14 +3157,49 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
+     return use_cuda_graph;
+ }
+ 
+-static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+-    return cgraph->nodes[0];
++static inline uint64_t ggml_cuda_graph_hash_mix(uint64_t h, uint64_t x) {
++    h ^= x + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
++    return h;
++}
++
++// Hash arena identity and tensor topology/shapes (not data pointers, since graph_optimize runs pre-alloc)
++static uint64_t ggml_cuda_graph_get_key(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
++    if (cgraph->uid != 0 && cgraph->uid == cuda_ctx->last_cgraph_uid) {
++        return cuda_ctx->last_cgraph_key;
++    }
++
++    uint64_t h = 0xcbf29ce484222325ULL;
++    h = ggml_cuda_graph_hash_mix(h, cgraph->n_nodes > 0 ? (uintptr_t) cgraph->nodes[0] : 0);
++    h = ggml_cuda_graph_hash_mix(h, (uint64_t) cgraph->n_nodes);
++    h = ggml_cuda_graph_hash_mix(h, (uint64_t) cgraph->n_leafs);
++
++    for (int i = 0; i < cgraph->n_nodes; ++i) {
++        const ggml_tensor * node = cgraph->nodes[i];
++        h = ggml_cuda_graph_hash_mix(h, ((uint64_t) node->op << 32) | (uint32_t) node->type);
++        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++            h = ggml_cuda_graph_hash_mix(h, (uint64_t) node->ne[d]);
++        }
++        for (int j = 0; j < 2; ++j) {
++            const ggml_tensor * src = node->src[j];
++            if (src != nullptr) {
++                h = ggml_cuda_graph_hash_mix(h, (uint64_t) src->type);
++                for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++                    h = ggml_cuda_graph_hash_mix(h, (uint64_t) src->ne[d]);
++                }
++            }
++        }
++    }
++
++    if (cgraph->uid != 0) {
++        cuda_ctx->last_cgraph_uid = cgraph->uid;
++        cuda_ctx->last_cgraph_key = h;
++    }
++    return h;
+ }
+ 
+-static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
++static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, uint64_t graph_key) {
+     bool res = false;
+ 
+-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (cgraph->uid != 0 &&
+@@ -3280,7 +3343,7 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+ }
+ #endif // USE_CUDA_GRAPH
+ 
+-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
++static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const uint64_t graph_key) {
+     bool graph_evaluated_or_captured = false;
+ 
+     // flag used to determine whether it is an integrated_gpu
+@@ -3510,7 +3573,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ }
+ 
+ #ifdef USE_CUDA_GRAPH
+-static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
++static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const uint64_t graph_key) {
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+@@ -3533,10 +3596,19 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+ 
+     bool use_cuda_graph             = false;
+     bool cuda_graph_update_required = false;
+-    const void * graph_key = nullptr;
++    uint64_t graph_key = 0;
++
++    static const bool q4_profile = getenv("Q4_PROFILE") != nullptr;
++    const int64_t tp0 = q4_profile ? ggml_time_us() : 0;
++    int64_t tp_key = 0, tp_update = 0, tp_exec = 0;
++    bool prof_uid_hit = false;
+ 
+ #ifdef USE_CUDA_GRAPH
+-    graph_key = ggml_cuda_graph_get_key(cgraph);
++    graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
++    if (q4_profile) {
++        const int64_t tp1 = ggml_time_us();
++        tp_key = tp1 - tp0;
++    }
+ 
+     ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ 
+@@ -3544,9 +3616,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+     if (graph->is_enabled()) {
+         // graph->uid is set only for a compatible graph (see ggml_cuda_graph_update_required), so a reused graph needs no new check
+         const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
++        prof_uid_hit = graph_reused;
+         const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
+         if (graph_compatible) {
+-            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
++            const int64_t tp_u0 = q4_profile ? ggml_time_us() : 0;
++            const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph, graph_key);
++            if (q4_profile) {
++                tp_update = ggml_time_us() - tp_u0;
++            }
+ 
+             if (!graph->warmup_complete) {
+                 // Warmup: need at least 2 calls with no property change on the 2nd call
+@@ -3586,7 +3663,30 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+     }
+ 
++    const int64_t tp_e0 = q4_profile ? ggml_time_us() : 0;
+     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
++    if (q4_profile) {
++        tp_exec = ggml_time_us() - tp_e0;
++        struct cuda_prof_acc {
++            int64_t calls = 0, replay = 0, capture = 0, eager = 0, uid_hit = 0, key_us = 0, upd_us = 0, exec_us = 0;
++        };
++        static cuda_prof_acc cacc[2];
++        const int idx = cgraph->n_nodes > 2000 ? 1 : 0;
++        auto & a = cacc[idx];
++        a.calls++;
++        if (use_cuda_graph && !cuda_graph_update_required) { a.replay++; }
++        else if (use_cuda_graph && cuda_graph_update_required) { a.capture++; }
++        else { a.eager++; }
++        a.uid_hit += prof_uid_hit ? 1 : 0;
++        a.key_us += tp_key;
++        a.upd_us += tp_update;
++        a.exec_us += tp_exec;
++        if (a.calls % 50 == 0) {
++            fprintf(stderr, "Q4_PROF_CUDA[%s] calls=%ld replay=%ld capture=%ld eager=%ld uid_hit=%ld avg_us: key=%.0f upd=%.0f exec=%.0f\n",
++                    idx ? "TGT" : "DFT", (long) a.calls, (long) a.replay, (long) a.capture, (long) a.eager, (long) a.uid_hit,
++                    (double) a.key_us / a.calls, (double) a.upd_us / a.calls, (double) a.exec_us / a.calls);
++        }
++    }
+ 
+     return GGML_STATUS_SUCCESS;
+ }
+@@ -3626,7 +3726,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+     }
+ 
+ #ifdef USE_CUDA_GRAPH
+-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
++    const uint64_t graph_key = ggml_cuda_graph_get_key(cuda_ctx, cgraph);
+     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+ #else
+     const bool use_cuda_graph = false;
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 02e4ede7c..206432583 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -21,6 +21,10 @@
+         #if defined(_POSIX_MEMLOCK_RANGE)
+             #include <sys/resource.h>
+         #endif
++        #if defined(__linux__)
++            #include <sys/syscall.h>
++            #include <sys/uio.h>
++        #endif
+     #endif
+ #endif
+ 
+@@ -1124,6 +1128,40 @@ void llama_prefetch(llama_memory_ranges mr) {
+                 llama_format_win_err(GetLastError()).c_str());
+     }
+ #else
++#if defined(__linux__) && defined(SYS_process_madvise) && defined(SYS_pidfd_open)
++    static bool use_process_madvise = true;
++    static const int self_pidfd = [] {
++        const int fd = (int) syscall(SYS_pidfd_open, getpid(), 0);
++        if (fd >= 0) {
++            fcntl(fd, F_SETFD, FD_CLOEXEC);
++        }
++        return fd;
++    }();
++    if (use_process_madvise && self_pidfd >= 0 && mr.size() > 1) {
++        constexpr size_t max_iov = 1024;
++        std::vector<struct iovec> iovs(std::min(mr.size(), max_iov));
++        size_t offset = 0;
++        bool ok = true;
++        while (offset < mr.size()) {
++            const size_t n = std::min(mr.size() - offset, max_iov);
++            for (size_t i = 0; i < n; ++i) {
++                iovs[i].iov_base = const_cast<void *>(mr[offset + i].addr);
++                iovs[i].iov_len  = mr[offset + i].size;
++            }
++            if (syscall(SYS_process_madvise, self_pidfd, iovs.data(), n, MADV_WILLNEED, 0) < 0) {
++                if (errno == EPERM || errno == ENOSYS || errno == EINVAL) {
++                    use_process_madvise = false;
++                }
++                ok = false;
++                break;
++            }
++            offset += n;
++        }
++        if (ok) {
++            return;
++        }
++    }
++#endif
+     for (const auto & range : mr) {
+         // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
+         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
+diff --git a/src/models/models.h b/src/models/models.h
+index ebb1f2113..0db16002d 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -6,7 +6,9 @@
+ 
+ // note: almost all graphs require at least sqrtf, so include cmath globally
+ #include <cmath>
++#include <cstdint>
+ #include <map>
++#include <mutex>
+ 
+ class llama_memory_hybrid_idx_context;
+ 
+@@ -3147,6 +3149,15 @@ struct llama_model_qwen4exp : public llama_model_base {
+     void load_arch_tensors(llama_model_loader & ml) override;
+     uint32_t graph_nodes_per_tensor() const override { return 32; }
+ 
++    // Direct-mapped host cache for hot lazy-loaded PLE rows during small decode batches
++    struct ple_row_cache {
++        static constexpr uint32_t SIZE = 131072;
++        mutable std::mutex mtx;
++        std::vector<int32_t>  keys;
++        std::vector<uint16_t> vals;
++    };
++    mutable ple_row_cache ple_cache;
++
+     struct graph : public llm_build_delta_net_base {
+         graph(const llm_graph_params & params);
+     protected:
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 80357f037..cf866986c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -478,8 +478,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_tensor * ple_emb = nullptr;
+     if (hparams.ple_n_heads > 0) {
+         ple_emb = build_inp_ple(mctx_hyb);
+-        // make sure ple_emb and build_inp_embd are in the same graph split
+-        ggml_build_forward_expand(gf, ple_emb);
++        if (ple_emb->op != GGML_OP_NONE) {
++            // make sure ple_emb and build_inp_embd are in the same graph split
++            ggml_build_forward_expand(gf, ple_emb);
++        }
+     }
+ 
+     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
+@@ -1292,7 +1294,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+ 
+ class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
+ public:
+-    llm_graph_input_qwen4exp_ple(const llama_model & model,
++    llm_graph_input_qwen4exp_ple(const llama_model_qwen4exp & model,
+                         const llama_kv_cache_context * mctx) : model(model), mctx(mctx) {}
+     virtual ~llm_graph_input_qwen4exp_ple() = default;
+ 
+@@ -1300,18 +1302,26 @@ public:
+ 
+     bool can_reuse(const llm_graph_params & params) override {
+         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
++        if (emb != nullptr) {
++            return emb->ne[1] == params.ubatch.n_tokens;
++        }
+         return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+     }
+ 
+     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
++    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens] (host-gathered decode path)
+ 
+-    const llama_model & model;
++    const llama_model_qwen4exp & model;
+ 
+     // the predecessor tokens live in the attention KV cells (ext.tok)
+     const llama_kv_cache_context * mctx;
+ 
+     // scratch, reused across set_input() calls
+     std::vector<llama_token> prev;
++    std::vector<int32_t>     idx;
++    std::vector<int64_t>     ctx;
++    std::vector<int32_t>     miss_rows;
++    std::vector<float>       gathered;
+ };
+ 
+ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1335,7 +1345,8 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+     const int64_t eos      = hparams.ple_eos_token_id;
+     const int64_t n_prev   = n_gram - 1;
+ 
+-    std::vector<int32_t> idx(n_heads * n_tokens);
++    idx.resize(n_heads * n_tokens);
++    ctx.resize(n_gram);
+ 
+     GGML_ASSERT(mctx != nullptr);
+ 
+@@ -1351,7 +1362,6 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+         // an EOS in the window resets everything at or before it
+         // a missing predecessor (before the sequence start, or no cached cell) reads as EOS
+         // the EOS of the token itself does not cut its own context, as in the reference
+-        std::vector<int64_t> ctx(n_gram);
+         ctx[0] = tok_of(i);
+         bool cut = false;
+         for (int64_t s = 1; s < n_gram; ++s) {
+@@ -1375,13 +1385,71 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+         }
+     }
+ 
+-    {
+-        ggml_tensor * ple = model.per_layer_tok_embd;
++    ggml_tensor * ple = model.per_layer_tok_embd;
++    const bool prefetch = model.can_prefetch.count(ple);
++
++    if (emb != nullptr) {
++        if (!ple || !ple->data || !ple->buffer || !ggml_backend_buffer_is_host(ple->buffer)) {
++            return;
++        }
++        const int64_t head_dim = hparams.ple_head_dim;
++        gathered.resize(idx.size() * (size_t) head_dim);
++        miss_rows.clear();
++
++        if (n_tokens <= 32) {
++            auto & cache = model.ple_cache;
++            std::lock_guard<std::mutex> lock(cache.mtx);
++            if (cache.keys.empty()) {
++                cache.keys.assign(llama_model_qwen4exp::ple_row_cache::SIZE, -1);
++                cache.vals.resize((size_t) llama_model_qwen4exp::ple_row_cache::SIZE * (size_t) head_dim);
++            }
++
++            if (prefetch) {
++                for (const int32_t row_id : idx) {
++                    const uint32_t slot = ((uint32_t) row_id * 2654435761u) & (llama_model_qwen4exp::ple_row_cache::SIZE - 1);
++                    if (cache.keys[slot] != row_id) {
++                        miss_rows.push_back(row_id);
++                    }
++                }
++                if (!miss_rows.empty()) {
++                    llama_prefetch_rows(ple, miss_rows.data(), miss_rows.size());
++                }
++            }
++
++            for (size_t k = 0; k < idx.size(); ++k) {
++                const int32_t row_id = idx[k];
++                const uint32_t slot = ((uint32_t) row_id * 2654435761u) & (llama_model_qwen4exp::ple_row_cache::SIZE - 1);
++                uint16_t * slot_ptr = cache.vals.data() + (size_t) slot * (size_t) head_dim;
++                if (cache.keys[slot] != row_id) {
++                    std::memcpy(slot_ptr, (const char *) ple->data + (size_t) row_id * ple->nb[1],
++                                (size_t) head_dim * sizeof(uint16_t));
++                    cache.keys[slot] = row_id;
++                }
++                ggml_bf16_to_fp32_row((const ggml_bf16_t *) slot_ptr, gathered.data() + k * (size_t) head_dim, head_dim);
++            }
++        } else {
++            if (prefetch) {
++                llama_prefetch_rows(ple, idx.data(), idx.size());
++            }
++            for (size_t k = 0; k < idx.size(); ++k) {
++                const auto * src = (const ggml_bf16_t *) ((const char *) ple->data + (size_t) idx[k] * ple->nb[1]);
++                ggml_bf16_to_fp32_row(src, gathered.data() + k * (size_t) head_dim, head_dim);
++            }
++        }
+ 
+-        const bool prefetch = model.can_prefetch.count(ple);
+-        if (prefetch) {
+-            llama_prefetch_rows(ple, idx.data(), idx.size());
++        if (model.per_layer_tok_embd_s) {
++            const float scale = model.per_layer_tok_embd_scale;
++            for (float & v : gathered) {
++                v *= scale;
++            }
+         }
++
++        ggml_backend_tensor_set(emb, gathered.data(), 0, gathered.size() * sizeof(float));
++        return;
++    }
++
++    if (prefetch) {
++        llama_prefetch_rows(ple, idx.data(), idx.size());
+     }
+ 
+     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+@@ -1427,7 +1495,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
+     const int64_t n_heads = hparams.ple_n_heads;
+ 
+     // the attention cells see every ubatch regardless of the layer types
+-    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
++    auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(
++        static_cast<const llama_model_qwen4exp &>(model), mctx_hyb->get_attn());
++
++    const bool host_gather = model.per_layer_tok_embd &&
++        model.per_layer_tok_embd->type == GGML_TYPE_BF16 &&
++        (!model.per_layer_tok_embd->buffer || ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer));
++    if (host_gather) {
++        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
++        ggml_set_input(ple_inp->emb);
++        ggml_tensor * emb = ple_inp->emb;
++        res->add_input(std::move(ple_inp));
++        cb(emb, "ple_embd", -1);
++        return emb;
++    }
+ 
+     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+     ggml_set_input(ple_inp->rows);

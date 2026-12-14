@@ -1,0 +1,5 @@
+ctx_tokens,prefill_tps,gen_tps,accept_pct,note
+2073,2016.35,32.64,54.17,book prefix
+8449,2181.00,35.42,54.67,book prefix
+34834,2046.33,30.98,52.54,book prefix
+991329,809.72,15.78,25.00,book repeated four times; 16 generated tokens

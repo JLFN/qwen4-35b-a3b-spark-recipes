@@ -1,0 +1,4 @@
+{"kind": "code", "prompt_n": 58, "prefill_tps": 21.0, "predicted_n": 400, "decode_tps": 78.98, "draft_n": 401, "accept": 327, "accept_pct": 81.5, "tok_per_step": 5.48, "wall_s": 7.8}
+{"kind": "code", "prompt_n": 4, "prefill_tps": 65.3, "predicted_n": 400, "decode_tps": 81.26, "draft_n": 401, "accept": 327, "accept_pct": 81.5, "tok_per_step": 5.48, "wall_s": 5.0}
+{"kind": "code", "prompt_n": 4, "prefill_tps": 48.8, "predicted_n": 400, "decode_tps": 85.24, "draft_n": 401, "accept": 327, "accept_pct": 81.5, "tok_per_step": 5.48, "wall_s": 4.8}
+=== code: median 81.26 tok/s (min 78.98, max 85.24), n=3

@@ -1,0 +1,4 @@
+{"kind": "prose", "prompt_n": 33, "prefill_tps": 174.0, "predicted_n": 400, "decode_tps": 35.82, "draft_n": 261, "accept": 169, "accept_pct": 64.8, "tok_per_step": 1.73, "wall_s": 11.3}
+{"kind": "prose", "prompt_n": 4, "prefill_tps": 65.7, "predicted_n": 400, "decode_tps": 43.54, "draft_n": 261, "accept": 169, "accept_pct": 64.8, "tok_per_step": 1.73, "wall_s": 9.2}
+{"kind": "prose", "prompt_n": 4, "prefill_tps": 61.1, "predicted_n": 400, "decode_tps": 43.49, "draft_n": 261, "accept": 169, "accept_pct": 64.8, "tok_per_step": 1.73, "wall_s": 9.2}
+=== prose: median 43.49 tok/s (min 35.82, max 43.54), n=3
