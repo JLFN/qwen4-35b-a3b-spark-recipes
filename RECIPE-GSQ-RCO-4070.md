@@ -39,9 +39,16 @@ Effective configuration:
     -ub 512 -t 10 --parallel 1
     --flash-attn on --lazy-mode on -ot per_layer_token_embd=CPU
     --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf --no-mmproj-offload
-    --no-reasoning-preserve --jinja
+    --no-reasoning-preserve --reasoning-effort xhigh --jinja
     Q4_DFLASH_P_CUM_MIN=0.30
     LLAMA_KV_ROWS_DISABLE=1
+
+start-gsq-pr2.sh overrides CTX to 131072 and MOE_CACHE to 6000. Sampling is
+not set on the server: the model card's temperature 1.0 and top_p 0.95 come
+from the open-grok client config, and top_k 20, min_p 0.05, presence 0 and
+repeat 1.0 come from the GGUF template defaults. The card requires reasoning
+effort xhigh; the template default is high, so the launcher now passes the
+flag explicitly.
 
 The model loads in about 14 seconds and uses 8795 MiB of the 12282 MiB
 VRAM, leaving room for a larger context if needed.
