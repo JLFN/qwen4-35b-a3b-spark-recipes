@@ -1,6 +1,7 @@
 # Swift-Qwen4-35B-A3B GSQ-RCO IQ3_S on the RTX 4070 SUPER
 
-Measured 2026-12-13 on the local RTX 4070 SUPER (12 GB, sm_89, CUDA 13.3).
+Measured 2026-12-14 on the local RTX 4070 SUPER (12 GB, sm_89, CUDA 13.3);
+the pre-PR2 baseline in the measured section is from 2026-12-13.
 
 Model: ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF, tier IQ3_S, shard 1 only,
 plus the optional Q8_0 n-gram table via `--ple`. The 40.96 GB BF16 shard 2 is
@@ -21,10 +22,11 @@ SHA-256, all three match the repository SHA256SUMS:
 
 ## Start
 
-    /app/models/swift-gsq-rco/start-gsq-clean.sh       no adapter
-    /app/models/swift-gsq-rco/start-gsq-uncensored.sh  Heretic LoRA, scale 1.0
+    /app/models/swift-gsq-rco/start-gsq-pr2.sh start    production, 131072 ctx
+    /app/models/swift-gsq-rco/start-gsq-clean.sh        no adapter, 32768 ctx
+    /app/models/swift-gsq-rco/start-gsq-uncensored.sh   Heretic LoRA, scale 1.0
 
-Both stop an existing server, start the configuration detached, wait for
+All three stop an existing server, start the configuration detached, wait for
 `/health` and then verify through `/lora-adapters` that the adapter state is
 what the script promises. The plain `start-gsq-dflash.sh` remains available as
 the shared launcher and runs in the foreground.
@@ -32,46 +34,54 @@ the shared launcher and runs in the foreground.
 Effective configuration:
 
     -m IQ3_S-00001-of-00002.gguf --ple ngram-Q8_0.gguf_file
-    -c 32768 -ctk q8_0 -ctv q8_0
-    -ngl 99 -cmoe --moe-cache-mib 5056
+    -c 131072 -ctk q8_0 -ctv q8_0
+    -ngl 99 -cmoe --moe-cache-mib 6000
     --spec-type draft-dflash2 --spec-draft-n-max 7 --spec-draft-p-min 0.5
     --model-draft qwen4-35b-a3b-dflash2-q8.gguf
-    -ub 512 -t 10 --parallel 1
+    -ub 1024 -t 10 --parallel 1
     --flash-attn on --lazy-mode on -ot per_layer_token_embd=CPU
     --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf --no-mmproj-offload
     --no-reasoning-preserve --reasoning-effort xhigh --jinja
     Q4_DFLASH_P_CUM_MIN=0.30
     LLAMA_KV_ROWS_DISABLE=1
 
-start-gsq-pr2.sh overrides CTX to 131072 and MOE_CACHE to 6000. Sampling is
+That is the start-gsq-pr2.sh configuration, which is what the server runs.
+The plain start-gsq-clean.sh launcher keeps the smaller fixture: context
+32768, MoE cache 5056 MiB and ubatch 512. Sampling is
 not set on the server: the model card's temperature 1.0 and top_p 0.95 come
 from the open-grok client config, and top_k 20, min_p 0.05, presence 0 and
 repeat 1.0 come from the GGUF template defaults. The card requires reasoning
 effort xhigh; the template default is high, so the launcher now passes the
 flag explicitly.
 
-The model loads in about 14 seconds and uses 8795 MiB of the 12282 MiB
-VRAM, leaving room for a larger context if needed.
+With the 131072 context and the 6000 MiB cache the running server holds
+11582 MiB of the 12282 MiB VRAM. The 32768-context fixture uses 8795 MiB.
 
 ## Measured
 
-probe.py protocol, 128 greedy tokens, temperature 0, thinking off:
+probe.py protocol, 128 greedy tokens, temperature 0, thinking off.
 
-    code    139.53 tok/s   accept 82.76%   mean 4.00 tokens per step
-    prose    77.86 tok/s   accept 60.26%   mean 1.58 tokens per step
+Current sm_89 build, /app/llama-pr2-master/build-cuda89 at 1b68152f5, with
+context 131072, MoE cache 6000 MiB and ubatch 1024:
+
+    code   202.44 tok/s decode   220.15 tok/s prefill   82.93% accept   4.92 per step
+    prose  104.17 tok/s decode   228.82 tok/s prefill   62.35% accept   1.71 per step
+    32K    85.02 tok/s decode   2158.57 tok/s prefill   63.64% accept   1.38 per step
+
+The pre-PR2 build at /app/llama.cpp-qwen4/build-cuda with context 32768
+measured 139.53 tok/s on code at 82.76 percent and 77.86 on prose at 60.26
+percent, so the rebased tree raises code decode by 45 percent.
 
 Image input works: a 64x64 red PNG answered "red" with 45 prompt tokens.
 
-## Engine caveat
+## Engine status
 
-The 4070 runs the pre-PR2 tree at /app/llama.cpp-qwen4/build-cuda. The PR #2
-build at /app/llama-pr2-push/build-cuda89 (f3174e6b5) aborts on model load
-with an illegal CUDA memory access in quantize_row_q8_1_cuda, called from
-ggml_cuda_mul_mat_vec_q during the warm-up batch. It happens with both the
-UD-IQ4_XS and the GSQ-RCO IQ3_S model, and disabling CUDA graphs and the
-scheduler plan reuse does not avoid it. The same tree runs on the Spark
-(sm_121), so the regression is specific to sm_89. Use the pre-PR2 build on
-the 4070 until that kernel path is fixed.
+The sm_89 abort recorded in earlier revisions of this page is gone. The PR 2
+tree at f3174e6b5 aborted on model load with an illegal CUDA memory access in
+quantize_row_q8_1_cuda, called from ggml_cuda_mul_mat_vec_q during the
+warm-up batch, with both UD-IQ4_XS and GSQ-RCO IQ3_S. The rebased tree at
+1b68152f5 carries the memory fixes and serves this model on sm_89; the
+measurements above come from it.
 
 ## Uncensored variant (Heretic LoRA)
 
